@@ -112,6 +112,97 @@ def capture_window(hwnd):
     win32gui.DeleteObject(bmp.GetHandle())
     return img
 
+def detect_player(line):
+    """Извлекает ник только из распознанной строки чата."""
+    line = re.sub(r"§[0-9a-fk-or]", "", line, flags=re.I).strip()
+
+    # Формат: <Player> сообщение
+    m = re.match(
+        r"^\s*<([A-Za-zА-Яа-яЁё0-9_]{2,24})>\s*(.+)$",
+        line
+    )
+    if m:
+        return m.group(1)
+
+    # Форматы: [VIP] Player: сообщение
+    #           Player » сообщение
+    #           Player: сообщение
+    m = re.match(
+        r"^\s*(?:\[[^\]]{1,20}\]\s*)*"
+        r"([A-Za-zА-Яа-яЁё0-9_]{2,24})"
+        r"\s*(?::|»|›|：)\s*(.+)$",
+        line
+    )
+    if m:
+        return m.group(1)
+
+    return "Не определён"
+
+
+def get_ocr_lines(img):
+    """Возвращает отдельные строки OCR и координаты каждой строки."""
+    data = pytesseract.image_to_data(
+        img,
+        lang="rus+eng",
+        config="--psm 6",
+        output_type=pytesseract.Output.DICT
+    )
+
+    grouped = {}
+
+    for i, word in enumerate(data["text"]):
+        word = word.strip()
+        if not word:
+            continue
+
+        try:
+            confidence = float(data["conf"][i])
+        except (ValueError, TypeError):
+            confidence = -1
+
+        if confidence < 15:
+            continue
+
+        key = (
+            data["block_num"][i],
+            data["par_num"][i],
+            data["line_num"][i]
+        )
+
+        x = data["left"][i]
+        y = data["top"][i]
+        w = data["width"][i]
+        h = data["height"][i]
+
+        if key not in grouped:
+            grouped[key] = {
+                "words": [],
+                "left": x,
+                "top": y,
+                "right": x + w,
+                "bottom": y + h
+            }
+
+        item = grouped[key]
+        item["words"].append(word)
+        item["left"] = min(item["left"], x)
+        item["top"] = min(item["top"], y)
+        item["right"] = max(item["right"], x + w)
+        item["bottom"] = max(item["bottom"], y + h)
+
+    result = []
+
+    for item in grouped.values():
+        result.append({
+            "text": " ".join(item["words"]),
+            "left": item["left"],
+            "top": item["top"],
+            "right": item["right"],
+            "bottom": item["bottom"]
+        })
+
+    return sorted(result, key=lambda x: (x["top"], x["left"]))
+
 class HelperApp:
     def __init__(self, root):
         self.root = root
@@ -188,51 +279,120 @@ class HelperApp:
             self.worker = threading.Thread(target=self.monitor_loop, daemon=True)
             self.worker.start()
 
-    def monitor_loop(self):
-        try:
-            pytesseract.get_tesseract_version()
-        except Exception as e:
-            self.events.put(("status", f"OCR не найден: {e}. Установите Tesseract и задайте путь в README."))
-            self.running = False
-            self.events.put(("stopped", None))
-            return
-        while self.running:
-            hwnd = find_minecraft_window()
-            if not hwnd:
-                self.events.put(("status", "●  Ожидание окна Minecraft / Lunar / Badlion…"))
-                time.sleep(2); continue
-            try:
-                img = capture_window(hwnd)
-                if img is None:
-                    self.events.put(("status", "●  Не удалось захватить окно. Попробуйте оконный/безрамочный режим."))
-                    time.sleep(2); continue
-                text = pytesseract.image_to_string(img, lang="rus+eng", config="--psm 6")
-                normalized = text.lower()
-                if text.strip() and text != self.last_text:
-                    for rid, title, penalty, keys, explanation in RULES:
-                        if any(k in normalized for k in keys):
-                            key = (rid, re.sub(r"\s+"," ",normalized)[:300])
-                            now = time.time()
-                            if now - self.last_hit_key.get(key, 0) > 30:
-                                self.last_hit_key[key] = now
-                                player = "Не определён"
-                                for line in text.splitlines():
-                                    m = re.match(r"\s*([A-Za-zА-Яа-я0-9_]{2,24})\s*:\s*(.+)", line)
-                                    if m:
-                                        player = m.group(1); break
-                                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                                shot = EVIDENCE_DIR / f"evidence_{stamp}_{rid.replace('.','_')}.png"
-                                img.save(shot)
-                                event = {"rule":rid,"title":title,"player":player,"time":datetime.now().strftime("%H:%M:%S"),"shot":str(shot),"text":text[:1500]}
-                                self.events.put(("event", event))
-                                with open(BASE_DIR/"events.csv","a",newline="",encoding="utf-8-sig") as f:
-                                    csv.writer(f).writerow([event["time"],rid,title,player,shot])
-                            break
-                self.last_text = text
-                self.events.put(("status", "●  Мониторинг активен — анализируется только окно Minecraft"))
-            except Exception as e:
-                self.events.put(("status", f"Ошибка анализа: {e}"))
+    
+def monitor_loop(self):
+    try:
+        pytesseract.get_tesseract_version()
+    except Exception as e:
+        self.events.put(("status", f"OCR не найден: {e}"))
+        self.running = False
+        self.events.put(("stopped", None))
+        return
+
+    while self.running:
+        hwnd = find_minecraft_window()
+
+        if not hwnd:
+            self.events.put(("status", "● Ожидание окна Minecraft / Lunar / Badlion…"))
             time.sleep(2)
+            continue
+
+        try:
+            img = capture_window(hwnd)
+
+            if img is None:
+                self.events.put(("status", "● Не удалось захватить окно Minecraft"))
+                time.sleep(2)
+                continue
+
+            lines = get_ocr_lines(img)
+
+            for line in lines:
+                line_text = line["text"].strip()
+                normalized = line_text.lower()
+
+                if not line_text:
+                    continue
+
+                # Ищем нарушение только внутри конкретной строки
+                matched_rule = None
+
+                for rid, title, penalty, keys, explanation in RULES:
+                    if any(k in normalized for k in keys):
+                        matched_rule = (rid, title)
+                        break
+
+                if matched_rule is None:
+                    continue
+
+                rid, title = matched_rule
+
+                # Не создаём повторные снимки одной строки
+                key = (rid, re.sub(r"\s+", " ", normalized)[:300])
+                now = time.time()
+
+                if now - self.last_hit_key.get(key, 0) <= 30:
+                    continue
+
+                self.last_hit_key[key] = now
+
+                # Определяем ник из этой же строки
+                player = detect_player(line_text)
+
+                # Обрезаем изображение до строки OCR
+                padding_x = 12
+                padding_y = 6
+
+                left = max(0, line["left"] - padding_x)
+                top = max(0, line["top"] - padding_y)
+                right = min(img.width, line["right"] + padding_x)
+                bottom = min(img.height, line["bottom"] + padding_y)
+
+                line_image = img.crop((left, top, right, bottom))
+
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                shot = EVIDENCE_DIR / (
+                    f"evidence_{stamp}_{rid.replace('.', '_')}.png"
+                )
+
+                # Сохраняем только строку с совпадением
+                line_image.save(shot)
+
+                event = {
+                    "rule": rid,
+                    "title": title,
+                    "player": player,
+                    "time": datetime.now().strftime("%H:%M:%S"),
+                    "shot": str(shot),
+                    "text": line_text
+                }
+
+                self.events.put(("event", event))
+
+                with open(
+                    BASE_DIR / "events.csv",
+                    "a",
+                    newline="",
+                    encoding="utf-8-sig"
+                ) as f:
+                    csv.writer(f).writerow([
+                        event["time"],
+                        rid,
+                        title,
+                        player,
+                        line_text,
+                        shot
+                    ])
+
+            self.events.put((
+                "status",
+                "● Мониторинг активен — анализируются отдельные строки"
+            ))
+
+        except Exception as e:
+            self.events.put(("status", f"Ошибка анализа: {e}"))
+
+        time.sleep(2)
 
     def process_queue(self):
         try:
